@@ -19,8 +19,8 @@ import asyncio
 import random
 import re
 import os
+import sys
 from dotenv import load_dotenv
-from quiz_database import QuizDatabase
 
 # Load environment variables
 load_dotenv()
@@ -37,10 +37,23 @@ if not TOKEN:
         print("See the README for setup instructions.")
         exit(1)
 
+# Check if token is still placeholder
+if TOKEN == "YOUR_BOT_TOKEN_HERE":
+    print("❌ Please set your actual Discord bot token in environment variables or config.py")
+    print("Go to Railway Variables tab and add: DISCORD_BOT_TOKEN=your_actual_token")
+    exit(1)
+
 COMMAND_PREFIX = os.getenv('COMMAND_PREFIX', '!')
 
-# Initialize database
-db = QuizDatabase()
+# Initialize database with error handling
+try:
+    from quiz_database import QuizDatabase
+    db = QuizDatabase()
+    print("✅ Database initialized successfully")
+except Exception as e:
+    print(f"❌ Database initialization failed: {e}")
+    print("Bot will continue without database functionality")
+    db = None
 
 # ==================== BOT SETUP ====================
 intents = discord.Intents.default()
@@ -185,92 +198,128 @@ async def ask_one_question(state: QuizState, qnum: int, question: str, answers: 
     await asyncio.sleep(0.8)
 
 async def run_quiz(state: QuizState):
-    state.active = True
-    state.scores = {}
-    state.participants = set()
-    
-    # Start database session
-    state.session_id = db.start_quiz_session(state.channel.id)
-    
-    # Get questions from database
-    regular_questions = db.get_regular_questions()
-    bonus_questions = db.get_bonus_questions()
-    
-    if not regular_questions:
-        await state.channel.send("⚠️ **Error: No questions found in database!** Please add some questions first.")
-        state.active = False
-        return
-    
-    # Randomize regular questions and add bonus questions at the end
-    state.question_order = regular_questions[:]
-    random.shuffle(state.question_order)
-    
-    # Add bonus questions at the end
-    for bonus_q in bonus_questions:
-        state.question_order.append(bonus_q)
-
-    # pre-quiz countdown
-    await pre_quiz_countdown(state)
-
-    # ask each question
-    for idx, (q, a, secs, pts) in enumerate(state.question_order, start=1):
-        state.current_q_index = idx
-        state.current_question_tuple = (q, a, secs, pts)
-
-        await ask_one_question(state, idx, q, a, secs, pts)
-
-        if not state.active:
-            break
-
-    # Quiz finished
-    state.active = False
-    
-    # Record final scores in database
-    if state.session_id:
-        total_participants = len(state.participants)
-        total_questions = len(state.question_order)
-        db.end_quiz_session(state.session_id, total_questions, total_participants)
+    try:
+        state.active = True
+        state.scores = {}
+        state.participants = set()
         
-        # Record individual scores
-        for user, score in state.scores.items():
-            # Count questions answered and correct answers for this user
-            questions_answered = sum(1 for u in state.answered_users_for_q if u == user)
-            correct_answers = score  # Assuming 1 point per correct answer
-            db.record_score(state.session_id, user.id, user.display_name, score, questions_answered, correct_answers)
+        # Start database session if available
+        if db:
+            try:
+                state.session_id = db.start_quiz_session(state.channel.id)
+            except Exception as e:
+                print(f"Warning: Could not start database session: {e}")
+                state.session_id = None
+        
+        # Get questions from database or use fallback
+        if db:
+            try:
+                regular_questions = db.get_regular_questions()
+                bonus_questions = db.get_bonus_questions()
+            except Exception as e:
+                print(f"Warning: Could not get questions from database: {e}")
+                regular_questions = []
+                bonus_questions = []
+        else:
+            regular_questions = []
+            bonus_questions = []
+        
+        # Fallback questions if database fails
+        if not regular_questions:
+            fallback_questions = [
+                ("On which blockchain is Obelisk Paradox built?", ["solana"], 8, 1),
+                ("What is the in-game currency called?", ["$obx", "obx"], 6, 1),
+                ("What does PvP stand for?", ["player vs player", "player v player", "player versus player"], 10, 1),
+            ]
+            regular_questions = fallback_questions
+            bonus_questions = [("What kind of artist was recently onboarded? (Bonus: 2 points!)", ["sprite", "sprites"], 30, 2)]
+        
+        # Randomize regular questions and add bonus questions at the end
+        state.question_order = regular_questions[:]
+        random.shuffle(state.question_order)
+        
+        # Add bonus questions at the end
+        for bonus_q in bonus_questions:
+            state.question_order.append(bonus_q)
+
+        # pre-quiz countdown
+        await pre_quiz_countdown(state)
+
+        # ask each question
+        for idx, (q, a, secs, pts) in enumerate(state.question_order, start=1):
+            state.current_q_index = idx
+            state.current_question_tuple = (q, a, secs, pts)
+
+            await ask_one_question(state, idx, q, a, secs, pts)
+
+            if not state.active:
+                break
+
+        # Quiz finished
+        state.active = False
+        
+        # Record final scores in database if available
+        if db and state.session_id:
+            try:
+                total_participants = len(state.participants)
+                total_questions = len(state.question_order)
+                db.end_quiz_session(state.session_id, total_questions, total_participants)
+                
+                # Record individual scores
+                for user, score in state.scores.items():
+                    # Count questions answered and correct answers for this user
+                    questions_answered = sum(1 for u in state.answered_users_for_q if u == user)
+                    correct_answers = score  # Assuming 1 point per correct answer
+                    db.record_score(state.session_id, user.id, user.display_name, score, questions_answered, correct_answers)
+            except Exception as e:
+                print(f"Warning: Could not record scores to database: {e}")
+        
+        # Show leaderboard
+        if len(state.scores) == 0:
+            await state.channel.send("🏁 **Quiz finished!** No scores recorded this time.")
+        else:
+            # sort by score desc
+            lb = sorted(state.scores.items(), key=lambda kv: kv[1], reverse=True)
+            lines = [f"**{member.display_name}** — {pts} pts" for member, pts in lb]
+            await state.channel.send("🏁 **Quiz finished!**\n\n🏆 **Final Leaderboard** 🏆\n" + "\n".join(lines))
     
-    # Show leaderboard
-    if len(state.scores) == 0:
-        await state.channel.send("🏁 **Quiz finished!** No scores recorded this time.")
-    else:
-        # sort by score desc
-        lb = sorted(state.scores.items(), key=lambda kv: kv[1], reverse=True)
-        lines = [f"**{member.display_name}** — {pts} pts" for member, pts in lb]
-        await state.channel.send("🏁 **Quiz finished!**\n\n🏆 **Final Leaderboard** 🏆\n" + "\n".join(lines))
+    except Exception as e:
+        print(f"Error in run_quiz: {e}")
+        await state.channel.send("❌ **An error occurred during the quiz. Please try again.**")
+        state.active = False
 
 @bot.command(name="startquiz")
 async def startquiz(ctx: commands.Context):
-    ch = ctx.channel
-    state = quizzes.get(ch.id)
-    if state and state.active:
-        await ctx.send("⚠️ A quiz is already running in this channel.")
-        return
+    try:
+        ch = ctx.channel
+        state = quizzes.get(ch.id)
+        if state and state.active:
+            await ctx.send("⚠️ A quiz is already running in this channel.")
+            return
 
-    # (Re)create state for this channel
-    state = QuizState(channel=ch)
-    quizzes[ch.id] = state
+        # (Re)create state for this channel
+        state = QuizState(channel=ch)
+        quizzes[ch.id] = state
 
-    await run_quiz(state)
+        await run_quiz(state)
+    except Exception as e:
+        print(f"Error in startquiz command: {e}")
+        await ctx.send("❌ **An error occurred while starting the quiz. Please try again.**")
 
 @bot.command(name="endquiz")
 async def endquiz(ctx: commands.Context):
-    ch = ctx.channel
-    state = quizzes.get(ch.id)
-    if not state or not state.active:
-        await ctx.send("ℹ️ No active quiz to stop in this channel.")
-        return
-    state.active = False
-    state.accepting_answers = False
-    await ctx.send("🛑 **Quiz stopped.**")
+    try:
+        ch = ctx.channel
+        state = quizzes.get(ch.id)
+        if not state or not state.active:
+            await ctx.send("ℹ️ No active quiz to stop in this channel.")
+            return
+        state.active = False
+        state.accepting_answers = False
+        await ctx.send("🛑 **Quiz stopped.**")
+    except Exception as e:
+        print(f"Error in endquiz command: {e}")
+        await ctx.send("❌ **An error occurred while stopping the quiz.**")
 
 # ==================== QUIZ MANAGEMENT COMMANDS ====================
 
@@ -280,6 +329,10 @@ async def add_question(ctx: commands.Context, *, question_data: str):
     """Add a new question to the quiz database. Format: "Question text | answer1, answer2, answer3 | time_limit | points | is_bonus"
     Example: !addquestion "What is 2+2? | 4, four, four | 10 | 1 | false"
     """
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot add questions.")
+        return
+    
     try:
         # Parse the question data
         parts = question_data.split(" | ")
@@ -320,30 +373,38 @@ async def add_question(ctx: commands.Context, *, question_data: str):
 @commands.has_permissions(administrator=True)
 async def list_questions(ctx: commands.Context):
     """List all questions in the database with their IDs"""
-    questions = db.list_all_questions()
-    
-    if not questions:
-        await ctx.send("📝 **No questions found in database.**")
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot list questions.")
         return
     
-    # Create paginated response (Discord has 2000 character limit)
-    response = "📝 **Quiz Questions Database**\n\n"
-    
-    for q_id, question_text, answers, time_limit, points, bonus, status in questions:
-        # Truncate long questions
-        display_question = question_text[:100] + "..." if len(question_text) > 100 else question_text
-        display_answers = ', '.join(answers[:3]) + "..." if len(answers) > 3 else ', '.join(answers)
+    try:
+        questions = db.list_all_questions()
         
-        line = f"**ID {q_id}** {bonus} {status}\n{display_question}\n**Answers:** {display_answers}\n**Time:** {time_limit}s | **Points:** {points}\n\n"
+        if not questions:
+            await ctx.send("📝 **No questions found in database.**")
+            return
         
-        if len(response + line) > 1900:
+        # Create paginated response (Discord has 2000 character limit)
+        response = "📝 **Quiz Questions Database**\n\n"
+        
+        for q_id, question_text, answers, time_limit, points, bonus, status in questions:
+            # Truncate long questions
+            display_question = question_text[:100] + "..." if len(question_text) > 100 else question_text
+            display_answers = ', '.join(answers[:3]) + "..." if len(answers) > 3 else ', '.join(answers)
+            
+            line = f"**ID {q_id}** {bonus} {status}\n{display_question}\n**Answers:** {display_answers}\n**Time:** {time_limit}s | **Points:** {points}\n\n"
+            
+            if len(response + line) > 1900:
+                await ctx.send(response)
+                response = ""
+            
+            response += line
+        
+        if response:
             await ctx.send(response)
-            response = ""
-        
-        response += line
     
-    if response:
-        await ctx.send(response)
+    except Exception as e:
+        await ctx.send(f"❌ **Error listing questions:** {str(e)}")
 
 @bot.command(name="updatequestion")
 @commands.has_permissions(administrator=True)
@@ -352,6 +413,10 @@ async def update_question(ctx: commands.Context, question_id: int, *, update_dat
     Example: !updatequestion 1 "question_text:What is 3+3? | points:2"
     Available fields: question_text, answers, time_limit, points, is_bonus
     """
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot update questions.")
+        return
+    
     try:
         # Check if question exists
         question = db.get_question_by_id(question_id)
@@ -407,6 +472,10 @@ async def update_question(ctx: commands.Context, question_id: int, *, update_dat
 @commands.has_permissions(administrator=True)
 async def delete_question(ctx: commands.Context, question_id: int):
     """Soft delete a question (sets it to inactive)"""
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot delete questions.")
+        return
+    
     try:
         # Check if question exists
         question = db.get_question_by_id(question_id)
@@ -429,6 +498,10 @@ async def delete_question(ctx: commands.Context, question_id: int):
 @commands.has_permissions(administrator=True)
 async def reactivate_question(ctx: commands.Context, question_id: int):
     """Reactivate a deleted question"""
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot reactivate questions.")
+        return
+    
     try:
         # Check if question exists
         question = db.get_question_by_id(question_id)
@@ -451,6 +524,10 @@ async def reactivate_question(ctx: commands.Context, question_id: int):
 @commands.has_permissions(administrator=True)
 async def quiz_stats(ctx: commands.Context):
     """Show quiz statistics"""
+    if not db:
+        await ctx.send("❌ **Database not available.** Cannot show statistics.")
+        return
+    
     try:
         # Get question counts
         regular_questions = db.get_regular_questions()
@@ -479,67 +556,89 @@ async def quiz_stats(ctx: commands.Context):
 
 @bot.event
 async def on_message(message: discord.Message):
-    # Always process commands first
-    await bot.process_commands(message)
+    try:
+        # Always process commands first
+        await bot.process_commands(message)
 
-    # Ignore bot messages
-    if message.author.bot:
-        return
+        # Ignore bot messages
+        if message.author.bot:
+            return
 
-    ch = message.channel
-    state = quizzes.get(ch.id)
-    if not state or not state.active or not state.accepting_answers:
-        return
+        ch = message.channel
+        state = quizzes.get(ch.id)
+        if not state or not state.active or not state.accepting_answers:
+            return
 
-    # Allow answers to be milliseconds late (within 0.1 seconds)
-    now = asyncio.get_event_loop().time()
-    if now >= state.deadline + 0.1:  # Allow 100ms grace period
-        return
+        # Allow answers to be milliseconds late (within 0.1 seconds)
+        now = asyncio.get_event_loop().time()
+        if now >= state.deadline + 0.1:  # Allow 100ms grace period
+            return
 
-    # One attempt per user per question
-    if message.author in state.answered_users_for_q:
-        return  # Don't react to duplicate attempts
+        # One attempt per user per question
+        if message.author in state.answered_users_for_q:
+            return  # Don't react to duplicate attempts
 
-    # Track participants
-    state.participants.add(message.author)
+        # Track participants
+        state.participants.add(message.author)
 
-    # Evaluate the answer
-    q, answers, secs, pts = state.current_question_tuple
-    content_norm = normalize(message.content)
+        # Evaluate the answer
+        q, answers, secs, pts = state.current_question_tuple
+        content_norm = normalize(message.content)
 
-    awarded = 0
+        awarded = 0
 
-    # Multi-phrase scoring for the "Name 1 of 3 main ways..." question - only 1 point max
-    if "Name 1 of 3 main ways" in q:
-        # Only award 1 point if any correct answer is found, regardless of how many
-        for ans in answers:
-            if normalize(ans) in content_norm:
-                awarded = pts
-                break
-    else:
-        # simple any-match for other questions
-        for ans in answers:
-            if normalize(ans) in content_norm or content_norm in normalize(ans):
-                awarded = pts
-                break
+        # Multi-phrase scoring for the "Name 1 of 3 main ways..." question - only 1 point max
+        if "Name 1 of 3 main ways" in q:
+            # Only award 1 point if any correct answer is found, regardless of how many
+            for ans in answers:
+                if normalize(ans) in content_norm:
+                    awarded = pts
+                    break
+        else:
+            # simple any-match for other questions
+            for ans in answers:
+                if normalize(ans) in content_norm or content_norm in normalize(ans):
+                    awarded = pts
+                    break
 
-    # Mark user as attempted
-    state.answered_users_for_q.add(message.author)
+        # Mark user as attempted
+        state.answered_users_for_q.add(message.author)
 
-    # Store the answer for later reaction (after timer ends)
-    if not hasattr(state, 'pending_reactions'):
-        state.pending_reactions = []
+        # Store the answer for later reaction (after timer ends)
+        if not hasattr(state, 'pending_reactions'):
+            state.pending_reactions = []
+        
+        state.pending_reactions.append({
+            'message': message,
+            'awarded': awarded,
+            'user': message.author
+        })
     
-    state.pending_reactions.append({
-        'message': message,
-        'awarded': awarded,
-        'user': message.author
-    })
+    except Exception as e:
+        print(f"Error in on_message: {e}")
 
 @bot.event
 async def on_ready():
     print(f"✅ OBX Quiz Bot is online as {bot.user}")
-    print(f"📊 Database initialized with {len(db.get_all_questions())} questions")
+    if db:
+        try:
+            question_count = len(db.get_all_questions())
+            print(f"📊 Database initialized with {question_count} questions")
+        except Exception as e:
+            print(f"⚠️ Database warning: {e}")
+    else:
+        print("⚠️ Running without database - using fallback questions")
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    print(f"❌ Error in event {event}: {args} {kwargs}")
 
 if __name__ == "__main__":
-    bot.run(TOKEN)
+    try:
+        print("🚀 Starting Obelisk Paradox Quiz Bot...")
+        print(f"📝 Command prefix: {COMMAND_PREFIX}")
+        print(f"🔑 Token status: {'✅ Set' if TOKEN and TOKEN != 'YOUR_BOT_TOKEN_HERE' else '❌ Not set'}")
+        bot.run(TOKEN)
+    except Exception as e:
+        print(f"❌ Fatal error starting bot: {e}")
+        sys.exit(1)
